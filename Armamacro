@@ -1,0 +1,364 @@
+name: build
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.12"
+          cache-disabled: true
+      - name: Crear proyecto
+        run: |
+          P=/tmp/proj
+          mkdir -p $P/src/main/java/com/personal/armamacro $P/src/main/resources/assets/armamacro/lang
+          cd $P
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories {
+                  maven { name = 'Fabric'; url = 'https://maven.fabricmc.net/' }
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          EOF
+
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx1G
+          minecraft_version=1.21.4
+          yarn_mappings=1.21.4+build.8
+          loader_version=0.16.10
+          fabric_version=0.119.2+1.21.4
+          mod_version=1.0.0
+          maven_group=com.personal
+          archives_base_name=armamacro
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins {
+              id 'fabric-loom' version '1.9-SNAPSHOT'
+          }
+
+          version = project.mod_version
+          group = project.maven_group
+          base { archivesName = project.archives_base_name }
+
+          dependencies {
+              minecraft "com.mojang:minecraft:${project.minecraft_version}"
+              mappings "net.fabricmc:yarn:${project.yarn_mappings}:v2"
+              modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
+              modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_version}"
+          }
+
+          processResources {
+              inputs.property "version", project.version
+              filesMatching("fabric.mod.json") { expand "version": project.version }
+          }
+
+          tasks.withType(JavaCompile).configureEach { it.options.release = 21 }
+
+          java {
+              sourceCompatibility = JavaVersion.VERSION_21
+              targetCompatibility = JavaVersion.VERSION_21
+          }
+          EOF
+
+          cat > src/main/resources/fabric.mod.json <<'EOF'
+          {
+            "schemaVersion": 1,
+            "id": "armamacro",
+            "version": "${version}",
+            "name": "Arma Macro",
+            "description": "Secuencia de armas con una tecla y menu de configuracion.",
+            "authors": ["Yo"],
+            "license": "All-Rights-Reserved",
+            "environment": "client",
+            "entrypoints": {
+              "client": ["com.personal.armamacro.ArmaMacroClient"]
+            },
+            "depends": {
+              "fabricloader": ">=0.16.0",
+              "minecraft": "~1.21.4",
+              "java": ">=21",
+              "fabric-api": "*"
+            }
+          }
+          EOF
+
+          cat > src/main/resources/assets/armamacro/lang/en_us.json <<'EOF'
+          {
+            "key.armamacro.run": "Run weapon sequence",
+            "key.armamacro.config": "Open macro menu",
+            "category.armamacro": "Arma Macro"
+          }
+          EOF
+
+          cat > src/main/resources/assets/armamacro/lang/es_es.json <<'EOF'
+          {
+            "key.armamacro.run": "Ejecutar secuencia de armas",
+            "key.armamacro.config": "Abrir menu del macro",
+            "category.armamacro": "Arma Macro"
+          }
+          EOF
+
+          cat > src/main/java/com/personal/armamacro/ArmaMacroClient.java <<'EOF'
+          package com.personal.armamacro;
+
+          import net.fabricmc.api.ClientModInitializer;
+          import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+          import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
+          import net.minecraft.client.option.KeyBinding;
+          import net.minecraft.client.util.InputUtil;
+          import org.lwjgl.glfw.GLFW;
+
+          public class ArmaMacroClient implements ClientModInitializer {
+              public static KeyBinding runKey;
+              public static KeyBinding configKey;
+
+              @Override
+              public void onInitializeClient() {
+                  MacroConfig.load();
+
+                  runKey = KeyBindingHelper.registerKeyBinding(new KeyBinding(
+                          "key.armamacro.run", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_G, "category.armamacro"));
+                  configKey = KeyBindingHelper.registerKeyBinding(new KeyBinding(
+                          "key.armamacro.config", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_H, "category.armamacro"));
+
+                  ClientTickEvents.END_CLIENT_TICK.register(mc -> {
+                      while (configKey.wasPressed()) {
+                          if (mc.currentScreen == null) mc.setScreen(new ConfigScreen());
+                      }
+                      while (runKey.wasPressed()) {
+                          if (mc.currentScreen == null) MacroRunner.toggle();
+                      }
+                      MacroRunner.tick(mc);
+                  });
+              }
+          }
+          EOF
+
+          cat > src/main/java/com/personal/armamacro/MacroConfig.java <<'EOF'
+          package com.personal.armamacro;
+
+          import com.google.gson.Gson;
+          import com.google.gson.GsonBuilder;
+          import net.fabricmc.loader.api.FabricLoader;
+
+          import java.io.Reader;
+          import java.io.Writer;
+          import java.nio.file.Files;
+          import java.nio.file.Path;
+          import java.util.ArrayList;
+          import java.util.List;
+
+          public class MacroConfig {
+              public static final int MAX_STEPS = 10;
+              // 0 = solo cambiar slot, 1 = click derecho, 2 = click izquierdo, 3 = ambos
+              public static final String[] ACTION_NAMES = {"Solo slot", "Click der.", "Click izq.", "Der + Izq"};
+
+              public static class Step {
+                  public boolean enabled = false;
+                  public int slot = 1;
+                  public int action = 1;
+                  public int delay = 100;
+              }
+
+              public List<Step> steps = new ArrayList<>();
+
+              private static MacroConfig instance = new MacroConfig();
+              private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
+
+              private static Path path() {
+                  return FabricLoader.getInstance().getConfigDir().resolve("armamacro.json");
+              }
+
+              public static MacroConfig get() {
+                  return instance;
+              }
+
+              public static void load() {
+                  MacroConfig cfg = null;
+                  try {
+                      if (Files.exists(path())) {
+                          try (Reader r = Files.newBufferedReader(path())) {
+                              cfg = GSON.fromJson(r, MacroConfig.class);
+                          }
+                      }
+                  } catch (Exception e) {
+                      e.printStackTrace();
+                  }
+                  if (cfg == null || cfg.steps == null) {
+                      cfg = new MacroConfig();
+                      int[] order = {1, 2, 3, 9, 8, 7, 6};
+                      for (int s : order) {
+                          Step st = new Step();
+                          st.enabled = true;
+                          st.slot = s;
+                          cfg.steps.add(st);
+                      }
+                  }
+                  while (cfg.steps.size() < MAX_STEPS) cfg.steps.add(new Step());
+                  while (cfg.steps.size() > MAX_STEPS) cfg.steps.remove(cfg.steps.size() - 1);
+                  instance = cfg;
+              }
+
+              public static void save() {
+                  try (Writer w = Files.newBufferedWriter(path())) {
+                      GSON.toJson(instance, w);
+                  } catch (Exception e) {
+                      e.printStackTrace();
+                  }
+              }
+          }
+          EOF
+
+          cat > src/main/java/com/personal/armamacro/MacroRunner.java <<'EOF'
+          package com.personal.armamacro;
+
+          import net.minecraft.client.MinecraftClient;
+          import net.minecraft.client.option.KeyBinding;
+          import net.minecraft.client.util.InputUtil;
+
+          import java.util.List;
+
+          public class MacroRunner {
+              private static boolean running = false;
+              private static int index = 0;
+              private static long nextTime = 0;
+
+              public static void toggle() {
+                  if (running) {
+                      running = false;
+                  } else {
+                      running = true;
+                      index = 0;
+                      nextTime = 0;
+                  }
+              }
+
+              public static void tick(MinecraftClient mc) {
+                  if (!running) return;
+                  if (mc.player == null || mc.world == null || mc.currentScreen != null) {
+                      running = false;
+                      return;
+                  }
+                  long now = System.currentTimeMillis();
+                  if (now < nextTime) return;
+
+                  List<MacroConfig.Step> steps = MacroConfig.get().steps;
+                  while (index < steps.size() && !steps.get(index).enabled) index++;
+                  if (index >= steps.size()) {
+                      running = false;
+                      return;
+                  }
+
+                  MacroConfig.Step s = steps.get(index);
+                  index++;
+
+                  mc.player.getInventory().selectedSlot = Math.max(1, Math.min(9, s.slot)) - 1;
+
+                  if (s.action == 1 || s.action == 3) press(mc.options.useKey);
+                  if (s.action == 2 || s.action == 3) press(mc.options.attackKey);
+
+                  nextTime = now + Math.max(0, s.delay);
+              }
+
+              private static void press(KeyBinding kb) {
+                  KeyBinding.onKeyPressed(InputUtil.fromTranslationKey(kb.getBoundKeyTranslationKey()));
+              }
+          }
+          EOF
+
+          cat > src/main/java/com/personal/armamacro/ConfigScreen.java <<'EOF'
+          package com.personal.armamacro;
+
+          import net.minecraft.client.gui.DrawContext;
+          import net.minecraft.client.gui.screen.Screen;
+          import net.minecraft.client.gui.widget.ButtonWidget;
+          import net.minecraft.client.gui.widget.TextFieldWidget;
+          import net.minecraft.text.Text;
+
+          public class ConfigScreen extends Screen {
+              private static final int ROW_H = 22;
+              private static final int TOP = 40;
+
+              private int x0;
+
+              public ConfigScreen() {
+                  super(Text.literal("Arma Macro - Secuencia de armas"));
+              }
+
+              private static Text onText(MacroConfig.Step s) {
+                  return Text.literal(s.enabled ? "ON" : "OFF");
+              }
+
+              @Override
+              protected void init() {
+                  x0 = this.width / 2 - 140;
+                  MacroConfig cfg = MacroConfig.get();
+
+                  for (int i = 0; i < MacroConfig.MAX_STEPS; i++) {
+                      final MacroConfig.Step s = cfg.steps.get(i);
+                      int y = TOP + i * ROW_H;
+
+                      addDrawableChild(ButtonWidget.builder(onText(s), b -> {
+                          s.enabled = !s.enabled;
+                          b.setMessage(onText(s));
+                      }).dimensions(x0, y, 40, 20).build());
+
+                      addDrawableChild(ButtonWidget.builder(Text.literal("Slot " + s.slot), b -> {
+                          s.slot = s.slot % 9 + 1;
+                          b.setMessage(Text.literal("Slot " + s.slot));
+                      }).dimensions(x0 + 44, y, 60, 20).build());
+
+                      addDrawableChild(ButtonWidget.builder(Text.literal(MacroConfig.ACTION_NAMES[s.action]), b -> {
+                          s.action = (s.action + 1) % MacroConfig.ACTION_NAMES.length;
+                          b.setMessage(Text.literal(MacroConfig.ACTION_NAMES[s.action]));
+                      }).dimensions(x0 + 108, y, 110, 20).build());
+
+                      TextFieldWidget delay = new TextFieldWidget(this.textRenderer, x0 + 222, y, 58, 20, Text.literal("ms"));
+                      delay.setMaxLength(5);
+                      delay.setText(String.valueOf(s.delay));
+                      delay.setTextPredicate(str -> str.matches("\\d{0,5}"));
+                      delay.setChangedListener(str -> s.delay = str.isEmpty() ? 0 : Integer.parseInt(str));
+                      addDrawableChild(delay);
+                  }
+
+                  addDrawableChild(ButtonWidget.builder(Text.literal("Guardar y cerrar"), b -> this.close())
+                          .dimensions(this.width / 2 - 75, TOP + MacroConfig.MAX_STEPS * ROW_H + 6, 150, 20).build());
+              }
+
+              @Override
+              public void render(DrawContext ctx, int mouseX, int mouseY, float delta) {
+                  super.render(ctx, mouseX, mouseY, delta);
+                  ctx.drawCenteredTextWithShadow(this.textRenderer, this.title, this.width / 2, 8, 0xFFFFFF);
+                  ctx.drawCenteredTextWithShadow(this.textRenderer,
+                          Text.literal("Clic en los botones para cambiar. Espera = cooldown en ms antes del siguiente paso."),
+                          this.width / 2, 20, 0xAAAAAA);
+                  int y = TOP - 10;
+                  ctx.drawTextWithShadow(this.textRenderer, "Usar", x0 + 8, y, 0xFFFFFF);
+                  ctx.drawTextWithShadow(this.textRenderer, "Slot", x0 + 62, y, 0xFFFFFF);
+                  ctx.drawTextWithShadow(this.textRenderer, "Accion", x0 + 140, y, 0xFFFFFF);
+                  ctx.drawTextWithShadow(this.textRenderer, "Espera ms", x0 + 224, y, 0xFFFFFF);
+              }
+
+              @Override
+              public void removed() {
+                  MacroConfig.save();
+              }
+          }
+          EOF
+      - name: Compilar
+        working-directory: /tmp/proj
+        run: gradle build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: armamacro-jar
+          path: /tmp/proj/build/libs/*.jar
