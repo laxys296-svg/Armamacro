@@ -6,6 +6,7 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -18,6 +19,7 @@ jobs:
         run: |
           P=/tmp/proj
           mkdir -p $P/src/main/java/com/personal/armamacro $P/src/main/resources/assets/armamacro/lang
+          if [ -f icon.png ]; then cp icon.png $P/src/main/resources/assets/armamacro/icon.png; fi
           cd $P
 
           cat > settings.gradle <<'EOF'
@@ -38,7 +40,7 @@ jobs:
           fabric_version=0.119.2+1.21.4
           mod_version=1.0.0
           maven_group=com.personal
-          archives_base_name=armamacro
+          archives_base_name=soup-visuals
           EOF
 
           cat > build.gradle <<'EOF'
@@ -75,10 +77,11 @@ jobs:
             "schemaVersion": 1,
             "id": "armamacro",
             "version": "${version}",
-            "name": "Arma Macro",
+            "name": "Soup Visuals",
             "description": "Secuencia de armas con una tecla y menu de configuracion.",
             "authors": ["Yo"],
             "license": "All-Rights-Reserved",
+            "icon": "assets/armamacro/icon.png",
             "environment": "client",
             "entrypoints": {
               "client": ["com.personal.armamacro.ArmaMacroClient"]
@@ -96,7 +99,7 @@ jobs:
           {
             "key.armamacro.run": "Run weapon sequence",
             "key.armamacro.config": "Open macro menu",
-            "category.armamacro": "Arma Macro"
+            "category.armamacro": "Soup Visuals"
           }
           EOF
 
@@ -104,7 +107,7 @@ jobs:
           {
             "key.armamacro.run": "Ejecutar secuencia de armas",
             "key.armamacro.config": "Abrir menu del macro",
-            "category.armamacro": "Arma Macro"
+            "category.armamacro": "Soup Visuals"
           }
           EOF
 
@@ -160,8 +163,10 @@ jobs:
 
           public class MacroConfig {
               public static final int MAX_STEPS = 10;
-              // 0 = solo cambiar slot, 1 = click derecho, 2 = click izquierdo, 3 = ambos
-              public static final String[] ACTION_NAMES = {"Solo slot", "Click der.", "Click izq.", "Der + Izq"};
+              // 0 = solo slot, 1 = der, 2 = izq, 3 = ambos, 4 = shift+der, 5 = shift+izq, 6 = shift+ambos
+              public static final String[] ACTION_NAMES = {
+                      "Solo slot", "Click der.", "Click izq.", "Der + Izq",
+                      "Shift+Der.", "Shift+Izq.", "Shift+Ambos"};
 
               public static class Step {
                   public boolean enabled = false;
@@ -206,6 +211,9 @@ jobs:
                   }
                   while (cfg.steps.size() < MAX_STEPS) cfg.steps.add(new Step());
                   while (cfg.steps.size() > MAX_STEPS) cfg.steps.remove(cfg.steps.size() - 1);
+                  for (Step st : cfg.steps) {
+                      if (st.action < 0 || st.action >= ACTION_NAMES.length) st.action = 1;
+                  }
                   instance = cfg;
               }
 
@@ -230,44 +238,85 @@ jobs:
 
           public class MacroRunner {
               private static boolean running = false;
+              private static boolean sneakHeld = false;
               private static int index = 0;
+              private static int phase = 0;
               private static long nextTime = 0;
+              private static MacroConfig.Step current = null;
 
               public static void toggle() {
                   if (running) {
-                      running = false;
+                      stop();
                   } else {
                       running = true;
                       index = 0;
+                      phase = 0;
                       nextTime = 0;
+                      current = null;
                   }
+              }
+
+              private static void stop() {
+                  if (sneakHeld) {
+                      MinecraftClient.getInstance().options.sneakKey.setPressed(false);
+                      sneakHeld = false;
+                  }
+                  running = false;
+                  phase = 0;
               }
 
               public static void tick(MinecraftClient mc) {
                   if (!running) return;
                   if (mc.player == null || mc.world == null || mc.currentScreen != null) {
-                      running = false;
+                      stop();
                       return;
                   }
                   long now = System.currentTimeMillis();
-                  if (now < nextTime) return;
 
-                  List<MacroConfig.Step> steps = MacroConfig.get().steps;
-                  while (index < steps.size() && !steps.get(index).enabled) index++;
-                  if (index >= steps.size()) {
-                      running = false;
+                  if (phase == 0) {
+                      if (now < nextTime) return;
+
+                      List<MacroConfig.Step> steps = MacroConfig.get().steps;
+                      while (index < steps.size() && !steps.get(index).enabled) index++;
+                      if (index >= steps.size()) {
+                          stop();
+                          return;
+                      }
+
+                      current = steps.get(index);
+                      index++;
+
+                      mc.player.getInventory().selectedSlot = Math.max(1, Math.min(9, current.slot)) - 1;
+
+                      if (current.action >= 4) {
+                          // Primero se agacha; el click sale 1 tick despues
+                          mc.options.sneakKey.setPressed(true);
+                          sneakHeld = true;
+                          phase = 1;
+                          return;
+                      }
+                      doClicks(mc, current.action);
+                      nextTime = now + Math.max(0, current.delay);
                       return;
                   }
 
-                  MacroConfig.Step s = steps.get(index);
-                  index++;
+                  if (phase == 1) {
+                      doClicks(mc, current.action - 3);
+                      phase = 2;
+                      return;
+                  }
 
-                  mc.player.getInventory().selectedSlot = Math.max(1, Math.min(9, s.slot)) - 1;
+                  if (phase == 2) {
+                      mc.options.sneakKey.setPressed(false);
+                      sneakHeld = false;
+                      phase = 0;
+                      nextTime = now + Math.max(0, current.delay);
+                  }
+              }
 
-                  if (s.action == 1 || s.action == 3) press(mc.options.useKey);
-                  if (s.action == 2 || s.action == 3) press(mc.options.attackKey);
-
-                  nextTime = now + Math.max(0, s.delay);
+              private static void doClicks(MinecraftClient mc, int a) {
+                  if (a == 1 || a == 3) press(mc.options.useKey);
+                  if (a == 2 || a == 3) press(mc.options.attackKey);
               }
 
               private static void press(KeyBinding kb) {
@@ -292,7 +341,7 @@ jobs:
               private int x0;
 
               public ConfigScreen() {
-                  super(Text.literal("Arma Macro - Secuencia de armas"));
+                  super(Text.literal("Soup Visuals - Secuencia de armas"));
               }
 
               private static Text onText(MacroConfig.Step s) {
