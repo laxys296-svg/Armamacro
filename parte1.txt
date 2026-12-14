@@ -1,0 +1,297 @@
+#####FILE:settings.gradle#####
+pluginManagement {
+    repositories {
+        maven { name = 'Fabric'; url = 'https://maven.fabricmc.net/' }
+        mavenCentral()
+        gradlePluginPortal()
+    }
+}
+
+#####FILE:gradle.properties#####
+org.gradle.jvmargs=-Xmx1G
+minecraft_version=1.21.4
+yarn_mappings=1.21.4+build.8
+loader_version=0.16.10
+fabric_version=0.119.2+1.21.4
+mod_version=1.0.0
+maven_group=com.personal
+archives_base_name=soup-visuals
+
+#####FILE:build.gradle#####
+plugins {
+    id 'fabric-loom' version '1.9-SNAPSHOT'
+}
+
+version = project.mod_version
+group = project.maven_group
+base { archivesName = project.archives_base_name }
+
+dependencies {
+    minecraft "com.mojang:minecraft:${project.minecraft_version}"
+    mappings "net.fabricmc:yarn:${project.yarn_mappings}:v2"
+    modImplementation "net.fabricmc:fabric-loader:${project.loader_version}"
+    modImplementation "net.fabricmc.fabric-api:fabric-api:${project.fabric_version}"
+}
+
+processResources {
+    inputs.property "version", project.version
+    filesMatching("fabric.mod.json") { expand "version": project.version }
+}
+
+tasks.withType(JavaCompile).configureEach { it.options.release = 21 }
+
+java {
+    sourceCompatibility = JavaVersion.VERSION_21
+    targetCompatibility = JavaVersion.VERSION_21
+}
+
+#####FILE:src/main/resources/fabric.mod.json#####
+{
+  "schemaVersion": 1,
+  "id": "armamacro",
+  "version": "${version}",
+  "name": "Soup Visuals",
+  "description": "Secuencia de armas con una tecla, perfiles y timers de cooldown.",
+  "authors": ["Yo"],
+  "license": "All-Rights-Reserved",
+  "icon": "assets/armamacro/icon.png",
+  "environment": "client",
+  "entrypoints": {
+    "client": ["com.personal.armamacro.ArmaMacroClient"]
+  },
+  "depends": {
+    "fabricloader": ">=0.16.0",
+    "minecraft": "~1.21.4",
+    "java": ">=21",
+    "fabric-api": "*"
+  }
+}
+
+#####FILE:src/main/resources/assets/armamacro/lang/en_us.json#####
+{
+  "key.armamacro.run": "Run weapon sequence",
+  "key.armamacro.config": "Open macro menu",
+  "key.armamacro.profile": "Switch HUD 1 / HUD 2",
+  "category.armamacro": "Soup Visuals"
+}
+
+#####FILE:src/main/resources/assets/armamacro/lang/es_es.json#####
+{
+  "key.armamacro.run": "Ejecutar secuencia de armas",
+  "key.armamacro.config": "Abrir menu del macro",
+  "key.armamacro.profile": "Cambiar HUD 1 / HUD 2",
+  "category.armamacro": "Soup Visuals"
+}
+
+#####FILE:src/main/java/com/personal/armamacro/ArmaMacroClient.java#####
+package com.personal.armamacro;
+
+import net.fabricmc.api.ClientModInitializer;
+import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
+import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
+import net.fabricmc.fabric.api.client.rendering.v1.HudRenderCallback;
+import net.minecraft.client.option.KeyBinding;
+import net.minecraft.client.util.InputUtil;
+import net.minecraft.text.Text;
+import org.lwjgl.glfw.GLFW;
+
+public class ArmaMacroClient implements ClientModInitializer {
+    public static KeyBinding runKey;
+    public static KeyBinding configKey;
+    public static KeyBinding profileKey;
+
+    @Override
+    public void onInitializeClient() {
+        MacroConfig.load();
+
+        runKey = KeyBindingHelper.registerKeyBinding(new KeyBinding(
+                "key.armamacro.run", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_G, "category.armamacro"));
+        configKey = KeyBindingHelper.registerKeyBinding(new KeyBinding(
+                "key.armamacro.config", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_H, "category.armamacro"));
+        profileKey = KeyBindingHelper.registerKeyBinding(new KeyBinding(
+                "key.armamacro.profile", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_J, "category.armamacro"));
+
+        HudRenderCallback.EVENT.register(CooldownHud::render);
+
+        ClientTickEvents.END_CLIENT_TICK.register(mc -> {
+            while (configKey.wasPressed()) {
+                if (mc.currentScreen == null) mc.setScreen(new ConfigScreen());
+            }
+            while (profileKey.wasPressed()) {
+                if (mc.currentScreen == null) {
+                    MacroConfig.switchProfile();
+                    if (mc.player != null) {
+                        mc.player.sendMessage(Text.literal("Perfil activo: " + MacroConfig.profileName()), true);
+                    }
+                }
+            }
+            while (runKey.wasPressed()) {
+                if (mc.currentScreen == null) MacroRunner.toggle();
+            }
+            MacroRunner.tick(mc);
+        });
+    }
+}
+
+#####FILE:src/main/java/com/personal/armamacro/MacroConfig.java#####
+package com.personal.armamacro;
+
+import com.google.gson.Gson;
+import com.google.gson.GsonBuilder;
+import net.fabricmc.loader.api.FabricLoader;
+import net.minecraft.item.ItemStack;
+import net.minecraft.registry.Registries;
+import net.minecraft.util.Identifier;
+
+import java.io.Reader;
+import java.io.Writer;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+
+public class MacroConfig {
+    public static final int MAX_STEPS = 10;
+    public static final int MAX_WEAPONS = 32;
+    public static final String[] ACTION_NAMES = {
+            "Solo slot", "Click der.", "Click izq.", "Der + Izq",
+            "Shift+Der.", "Shift+Izq.", "Shift+Ambos"};
+
+    public static class Step {
+        public boolean enabled = false;
+        public int slot = 1;
+        public int action = 1;
+        public int delay = 100;
+    }
+
+    public static class Weapon {
+        public String name = "";
+        public String item = "";
+        public int cd = 0;
+        public transient long readyAt = 0;
+    }
+
+    public static class Profile {
+        public List<Step> steps = new ArrayList<>();
+        public List<Weapon> weapons = new ArrayList<>();
+    }
+
+    public int activeProfile = 0;
+    public boolean skipOnCooldown = true;
+    public boolean showHud = true;
+    public List<Profile> profiles = new ArrayList<>();
+    public List<Step> steps;
+
+    private static MacroConfig instance = new MacroConfig();
+    private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
+
+    private static Path path() {
+        return FabricLoader.getInstance().getConfigDir().resolve("armamacro.json");
+    }
+
+    public static MacroConfig get() {
+        return instance;
+    }
+
+    public static Profile profile() {
+        return instance.profiles.get(instance.activeProfile);
+    }
+
+    public static String profileName() {
+        return "HUD " + (instance.activeProfile + 1);
+    }
+
+    public static void switchProfile() {
+        instance.activeProfile = 1 - instance.activeProfile;
+        MacroRunner.cancel();
+        save();
+    }
+
+    public static int findWeapon(Profile p, ItemStack st) {
+        if (st == null || st.isEmpty()) return -1;
+        String n = st.getName().getString().toLowerCase();
+        String id = Registries.ITEM.getId(st.getItem()).toString();
+        for (int i = 0; i < p.weapons.size(); i++) {
+            Weapon w = p.weapons.get(i);
+            if (w.name == null || w.name.isEmpty()) continue;
+            if (w.item != null && !w.item.isEmpty() && !w.item.equals(id)) continue;
+            if (n.contains(w.name.toLowerCase())) return i;
+        }
+        return -1;
+    }
+
+    public static ItemStack stackOf(String id) {
+        if (id == null || id.isEmpty()) return ItemStack.EMPTY;
+        Identifier ident = Identifier.tryParse(id);
+        if (ident == null) return ItemStack.EMPTY;
+        return new ItemStack(Registries.ITEM.get(ident));
+    }
+
+    private static List<Step> defaultSteps() {
+        List<Step> l = new ArrayList<>();
+        int[] order = {1, 2, 3, 9, 8, 7, 6};
+        for (int s : order) {
+            Step st = new Step();
+            st.enabled = true;
+            st.slot = s;
+            l.add(st);
+        }
+        return l;
+    }
+
+    private static void normalize(Profile p) {
+        if (p.steps == null) p.steps = new ArrayList<>();
+        while (p.steps.size() < MAX_STEPS) p.steps.add(new Step());
+        while (p.steps.size() > MAX_STEPS) p.steps.remove(p.steps.size() - 1);
+        for (Step st : p.steps) {
+            if (st.action < 0 || st.action >= ACTION_NAMES.length) st.action = 1;
+            if (st.slot < 1 || st.slot > 9) st.slot = 1;
+            if (st.delay < 0) st.delay = 0;
+        }
+        if (p.weapons == null) p.weapons = new ArrayList<>();
+        while (p.weapons.size() < MAX_WEAPONS) p.weapons.add(new Weapon());
+        while (p.weapons.size() > MAX_WEAPONS) p.weapons.remove(p.weapons.size() - 1);
+        for (Weapon w : p.weapons) {
+            if (w.name == null) w.name = "";
+            if (w.item == null) w.item = "";
+            if (w.cd < 0) w.cd = 0;
+        }
+    }
+
+    public static void load() {
+        MacroConfig cfg = null;
+        try {
+            if (Files.exists(path())) {
+                try (Reader r = Files.newBufferedReader(path())) {
+                    cfg = GSON.fromJson(r, MacroConfig.class);
+                }
+            }
+        } catch (Exception e) {
+            e.printStackTrace();
+        }
+        if (cfg == null) cfg = new MacroConfig();
+        if (cfg.profiles == null) cfg.profiles = new ArrayList<>();
+        if (cfg.profiles.isEmpty()) {
+            Profile p0 = new Profile();
+            p0.steps = (cfg.steps != null && !cfg.steps.isEmpty()) ? cfg.steps : defaultSteps();
+            cfg.profiles.add(p0);
+        }
+        cfg.steps = null;
+        while (cfg.profiles.size() < 2) {
+            Profile p = new Profile();
+            p.steps = defaultSteps();
+            cfg.profiles.add(p);
+        }
+        for (Profile p : cfg.profiles) normalize(p);
+        if (cfg.activeProfile < 0 || cfg.activeProfile > 1) cfg.activeProfile = 0;
+        instance = cfg;
+    }
+
+    public static void save() {
+        try (Writer w = Files.newBufferedWriter(path())) {
+            GSON.toJson(instance, w);
+        } catch (Exception e) {
+            e.printStackTrace();
+        }
+    }
+}
