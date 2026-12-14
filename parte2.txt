@@ -1,0 +1,209 @@
+#####FILE:src/main/java/com/personal/armamacro/MacroRunner.java#####
+package com.personal.armamacro;
+
+import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.option.KeyBinding;
+import net.minecraft.client.util.InputUtil;
+import net.minecraft.text.Text;
+
+import java.util.List;
+
+public class MacroRunner {
+    private static boolean running = false;
+    private static boolean sneakHeld = false;
+    private static int index = 0;
+    private static int phase = 0;
+    private static int executed = 0;
+    private static long nextTime = 0;
+    private static MacroConfig.Step current = null;
+    private static final boolean[] ready = new boolean[9];
+
+    public static void toggle() {
+        if (running) {
+            cancel();
+            return;
+        }
+        MinecraftClient mc = MinecraftClient.getInstance();
+        if (mc.player == null) return;
+        MacroConfig cfg = MacroConfig.get();
+        MacroConfig.Profile p = MacroConfig.profile();
+        long now = System.currentTimeMillis();
+        for (int i = 0; i < 9; i++) {
+            ready[i] = true;
+            if (cfg.skipOnCooldown) {
+                int wi = MacroConfig.findWeapon(p, mc.player.getInventory().getStack(i));
+                if (wi >= 0) {
+                    MacroConfig.Weapon w = p.weapons.get(wi);
+                    ready[i] = w.cd <= 0 || w.readyAt <= now;
+                }
+            }
+        }
+        running = true;
+        index = 0;
+        phase = 0;
+        executed = 0;
+        nextTime = 0;
+        current = null;
+    }
+
+    public static void cancel() {
+        if (sneakHeld) {
+            MinecraftClient.getInstance().options.sneakKey.setPressed(false);
+            sneakHeld = false;
+        }
+        running = false;
+        phase = 0;
+    }
+
+    private static int slotIdx(MacroConfig.Step s) {
+        return Math.max(1, Math.min(9, s.slot)) - 1;
+    }
+
+    public static void tick(MinecraftClient mc) {
+        if (!running) return;
+        if (mc.player == null || mc.world == null || mc.currentScreen != null) {
+            cancel();
+            return;
+        }
+        long now = System.currentTimeMillis();
+
+        if (phase == 0) {
+            if (now < nextTime) return;
+
+            MacroConfig cfg = MacroConfig.get();
+            MacroConfig.Profile p = MacroConfig.profile();
+            List<MacroConfig.Step> steps = p.steps;
+
+            while (index < steps.size()) {
+                MacroConfig.Step st = steps.get(index);
+                if (st.enabled && ready[slotIdx(st)]) break;
+                index++;
+            }
+            if (index >= steps.size()) {
+                if (executed == 0 && cfg.skipOnCooldown) {
+                    boolean anyEnabled = false;
+                    for (MacroConfig.Step st : steps) if (st.enabled) anyEnabled = true;
+                    if (anyEnabled) mc.player.sendMessage(Text.literal("Todas las armas estan en cooldown"), true);
+                }
+                cancel();
+                return;
+            }
+
+            current = steps.get(index);
+            index++;
+            executed++;
+
+            int si = slotIdx(current);
+            mc.player.getInventory().selectedSlot = si;
+
+            if (current.action != 0) {
+                int wi = MacroConfig.findWeapon(p, mc.player.getInventory().getStack(si));
+                if (wi >= 0) {
+                    MacroConfig.Weapon w = p.weapons.get(wi);
+                    if (w.cd > 0) w.readyAt = now + w.cd * 1000L;
+                }
+            }
+
+            if (current.action >= 4) {
+                mc.options.sneakKey.setPressed(true);
+                sneakHeld = true;
+                phase = 1;
+                return;
+            }
+            doClicks(mc, current.action);
+            nextTime = now + Math.max(0, current.delay);
+            return;
+        }
+
+        if (phase == 1) {
+            doClicks(mc, current.action - 3);
+            phase = 2;
+            return;
+        }
+
+        if (phase == 2) {
+            mc.options.sneakKey.setPressed(false);
+            sneakHeld = false;
+            phase = 0;
+            nextTime = now + Math.max(0, current.delay);
+        }
+    }
+
+    private static void doClicks(MinecraftClient mc, int a) {
+        if (a == 1 || a == 3) press(mc.options.useKey);
+        if (a == 2 || a == 3) press(mc.options.attackKey);
+    }
+
+    private static void press(KeyBinding kb) {
+        KeyBinding.onKeyPressed(InputUtil.fromTranslationKey(kb.getBoundKeyTranslationKey()));
+    }
+}
+
+#####FILE:src/main/java/com/personal/armamacro/CooldownHud.java#####
+package com.personal.armamacro;
+
+import net.minecraft.client.MinecraftClient;
+import net.minecraft.client.gui.DrawContext;
+import net.minecraft.client.render.RenderTickCounter;
+import net.minecraft.item.ItemStack;
+import net.minecraft.text.Text;
+
+import java.util.List;
+
+public class CooldownHud {
+    public static void render(DrawContext ctx, RenderTickCounter tickCounter) {
+        MinecraftClient mc = MinecraftClient.getInstance();
+        MacroConfig cfg = MacroConfig.get();
+        if (!cfg.showHud || mc.player == null || mc.options.hudHidden) return;
+
+        MacroConfig.Profile p = MacroConfig.profile();
+        List<MacroConfig.Weapon> ws = p.weapons;
+        long now = System.currentTimeMillis();
+
+        boolean[] inBar = new boolean[ws.size()];
+        ItemStack[] barStack = new ItemStack[ws.size()];
+        for (int i = 0; i < 9; i++) {
+            ItemStack st = mc.player.getInventory().getStack(i);
+            int wi = MacroConfig.findWeapon(p, st);
+            if (wi >= 0) {
+                inBar[wi] = true;
+                barStack[wi] = st;
+            }
+        }
+
+        int x = 6;
+        int y = 6;
+        int count = 0;
+        for (int i = 0; i < ws.size(); i++) {
+            MacroConfig.Weapon w = ws.get(i);
+            if (w.cd <= 0) continue;
+            long rem = w.readyAt - now;
+            if (rem <= 0 && !inBar[i]) continue;
+
+            ItemStack icon = barStack[i] != null ? barStack[i] : MacroConfig.stackOf(w.item);
+            ctx.drawItem(icon, x, y);
+
+            String txt;
+            int color;
+            if (rem > 0) {
+                long total = w.cd * 1000L;
+                int h = (int) Math.min(16, Math.ceil(16.0 * rem / total));
+                ctx.fill(x, y + 16 - h, x + 16, y + 16, 0xAA000000);
+                long secs = (rem + 999) / 1000;
+                txt = secs >= 60 ? (secs / 60) + ":" + String.format("%02d", secs % 60) : String.valueOf(secs);
+                color = 0xFFFF5555;
+            } else {
+                txt = "OK";
+                color = 0xFF55FF55;
+            }
+            ctx.drawCenteredTextWithShadow(mc.textRenderer, Text.literal(txt), x + 8, y + 18, color);
+
+            x += 26;
+            count++;
+            if (count % 10 == 0) {
+                x = 6;
+                y += 32;
+            }
+        }
+    }
+}
