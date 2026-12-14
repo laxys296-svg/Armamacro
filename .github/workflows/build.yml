@@ -78,7 +78,7 @@ jobs:
             "id": "armamacro",
             "version": "${version}",
             "name": "Soup Visuals",
-            "description": "Secuencia de armas con una tecla y menu de configuracion.",
+            "description": "Secuencia de armas con una tecla, perfiles y timers de cooldown.",
             "authors": ["Yo"],
             "license": "All-Rights-Reserved",
             "icon": "assets/armamacro/icon.png",
@@ -99,6 +99,7 @@ jobs:
           {
             "key.armamacro.run": "Run weapon sequence",
             "key.armamacro.config": "Open macro menu",
+            "key.armamacro.profile": "Switch HUD 1 / HUD 2",
             "category.armamacro": "Soup Visuals"
           }
           EOF
@@ -107,6 +108,7 @@ jobs:
           {
             "key.armamacro.run": "Ejecutar secuencia de armas",
             "key.armamacro.config": "Abrir menu del macro",
+            "key.armamacro.profile": "Cambiar HUD 1 / HUD 2",
             "category.armamacro": "Soup Visuals"
           }
           EOF
@@ -117,13 +119,16 @@ jobs:
           import net.fabricmc.api.ClientModInitializer;
           import net.fabricmc.fabric.api.client.event.lifecycle.v1.ClientTickEvents;
           import net.fabricmc.fabric.api.client.keybinding.v1.KeyBindingHelper;
+          import net.fabricmc.fabric.api.client.rendering.v1.HudRenderCallback;
           import net.minecraft.client.option.KeyBinding;
           import net.minecraft.client.util.InputUtil;
+          import net.minecraft.text.Text;
           import org.lwjgl.glfw.GLFW;
 
           public class ArmaMacroClient implements ClientModInitializer {
               public static KeyBinding runKey;
               public static KeyBinding configKey;
+              public static KeyBinding profileKey;
 
               @Override
               public void onInitializeClient() {
@@ -133,10 +138,22 @@ jobs:
                           "key.armamacro.run", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_G, "category.armamacro"));
                   configKey = KeyBindingHelper.registerKeyBinding(new KeyBinding(
                           "key.armamacro.config", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_H, "category.armamacro"));
+                  profileKey = KeyBindingHelper.registerKeyBinding(new KeyBinding(
+                          "key.armamacro.profile", InputUtil.Type.KEYSYM, GLFW.GLFW_KEY_J, "category.armamacro"));
+
+                  HudRenderCallback.EVENT.register(CooldownHud::render);
 
                   ClientTickEvents.END_CLIENT_TICK.register(mc -> {
                       while (configKey.wasPressed()) {
                           if (mc.currentScreen == null) mc.setScreen(new ConfigScreen());
+                      }
+                      while (profileKey.wasPressed()) {
+                          if (mc.currentScreen == null) {
+                              MacroConfig.switchProfile();
+                              if (mc.player != null) {
+                                  mc.player.sendMessage(Text.literal("Perfil activo: " + MacroConfig.profileName()), true);
+                              }
+                          }
                       }
                       while (runKey.wasPressed()) {
                           if (mc.currentScreen == null) MacroRunner.toggle();
@@ -153,6 +170,9 @@ jobs:
           import com.google.gson.Gson;
           import com.google.gson.GsonBuilder;
           import net.fabricmc.loader.api.FabricLoader;
+          import net.minecraft.item.ItemStack;
+          import net.minecraft.registry.Registries;
+          import net.minecraft.util.Identifier;
 
           import java.io.Reader;
           import java.io.Writer;
@@ -163,6 +183,7 @@ jobs:
 
           public class MacroConfig {
               public static final int MAX_STEPS = 10;
+              public static final int MAX_WEAPONS = 32;
               // 0 = solo slot, 1 = der, 2 = izq, 3 = ambos, 4 = shift+der, 5 = shift+izq, 6 = shift+ambos
               public static final String[] ACTION_NAMES = {
                       "Solo slot", "Click der.", "Click izq.", "Der + Izq",
@@ -175,7 +196,23 @@ jobs:
                   public int delay = 100;
               }
 
-              public List<Step> steps = new ArrayList<>();
+              public static class Weapon {
+                  public String name = "";   // texto que debe contener el nombre del item
+                  public String item = "";   // id del item, ej. minecraft:bow
+                  public int cd = 0;         // segundos de cooldown (0 = sin cooldown)
+                  public transient long readyAt = 0;
+              }
+
+              public static class Profile {
+                  public List<Step> steps = new ArrayList<>();
+                  public List<Weapon> weapons = new ArrayList<>();
+              }
+
+              public int activeProfile = 0;
+              public boolean skipOnCooldown = true;
+              public boolean showHud = true;
+              public List<Profile> profiles = new ArrayList<>();
+              public List<Step> steps; // formato viejo, solo para migrar
 
               private static MacroConfig instance = new MacroConfig();
               private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
@@ -186,6 +223,72 @@ jobs:
 
               public static MacroConfig get() {
                   return instance;
+              }
+
+              public static Profile profile() {
+                  return instance.profiles.get(instance.activeProfile);
+              }
+
+              public static String profileName() {
+                  return "HUD " + (instance.activeProfile + 1);
+              }
+
+              public static void switchProfile() {
+                  instance.activeProfile = 1 - instance.activeProfile;
+                  MacroRunner.cancel();
+                  save();
+              }
+
+              /** Devuelve el indice de la arma que coincide con ese item, o -1. */
+              public static int findWeapon(Profile p, ItemStack st) {
+                  if (st == null || st.isEmpty()) return -1;
+                  String n = st.getName().getString().toLowerCase();
+                  String id = Registries.ITEM.getId(st.getItem()).toString();
+                  for (int i = 0; i < p.weapons.size(); i++) {
+                      Weapon w = p.weapons.get(i);
+                      if (w.name == null || w.name.isEmpty()) continue;
+                      if (w.item != null && !w.item.isEmpty() && !w.item.equals(id)) continue;
+                      if (n.contains(w.name.toLowerCase())) return i;
+                  }
+                  return -1;
+              }
+
+              public static ItemStack stackOf(String id) {
+                  if (id == null || id.isEmpty()) return ItemStack.EMPTY;
+                  Identifier ident = Identifier.tryParse(id);
+                  if (ident == null) return ItemStack.EMPTY;
+                  return new ItemStack(Registries.ITEM.get(ident));
+              }
+
+              private static List<Step> defaultSteps() {
+                  List<Step> l = new ArrayList<>();
+                  int[] order = {1, 2, 3, 9, 8, 7, 6};
+                  for (int s : order) {
+                      Step st = new Step();
+                      st.enabled = true;
+                      st.slot = s;
+                      l.add(st);
+                  }
+                  return l;
+              }
+
+              private static void normalize(Profile p) {
+                  if (p.steps == null) p.steps = new ArrayList<>();
+                  while (p.steps.size() < MAX_STEPS) p.steps.add(new Step());
+                  while (p.steps.size() > MAX_STEPS) p.steps.remove(p.steps.size() - 1);
+                  for (Step st : p.steps) {
+                      if (st.action < 0 || st.action >= ACTION_NAMES.length) st.action = 1;
+                      if (st.slot < 1 || st.slot > 9) st.slot = 1;
+                      if (st.delay < 0) st.delay = 0;
+                  }
+                  if (p.weapons == null) p.weapons = new ArrayList<>();
+                  while (p.weapons.size() < MAX_WEAPONS) p.weapons.add(new Weapon());
+                  while (p.weapons.size() > MAX_WEAPONS) p.weapons.remove(p.weapons.size() - 1);
+                  for (Weapon w : p.weapons) {
+                      if (w.name == null) w.name = "";
+                      if (w.item == null) w.item = "";
+                      if (w.cd < 0) w.cd = 0;
+                  }
               }
 
               public static void load() {
@@ -199,21 +302,21 @@ jobs:
                   } catch (Exception e) {
                       e.printStackTrace();
                   }
-                  if (cfg == null || cfg.steps == null) {
-                      cfg = new MacroConfig();
-                      int[] order = {1, 2, 3, 9, 8, 7, 6};
-                      for (int s : order) {
-                          Step st = new Step();
-                          st.enabled = true;
-                          st.slot = s;
-                          cfg.steps.add(st);
-                      }
+                  if (cfg == null) cfg = new MacroConfig();
+                  if (cfg.profiles == null) cfg.profiles = new ArrayList<>();
+                  if (cfg.profiles.isEmpty()) {
+                      Profile p0 = new Profile();
+                      p0.steps = (cfg.steps != null && !cfg.steps.isEmpty()) ? cfg.steps : defaultSteps();
+                      cfg.profiles.add(p0);
                   }
-                  while (cfg.steps.size() < MAX_STEPS) cfg.steps.add(new Step());
-                  while (cfg.steps.size() > MAX_STEPS) cfg.steps.remove(cfg.steps.size() - 1);
-                  for (Step st : cfg.steps) {
-                      if (st.action < 0 || st.action >= ACTION_NAMES.length) st.action = 1;
+                  cfg.steps = null;
+                  while (cfg.profiles.size() < 2) {
+                      Profile p = new Profile();
+                      p.steps = defaultSteps();
+                      cfg.profiles.add(p);
                   }
+                  for (Profile p : cfg.profiles) normalize(p);
+                  if (cfg.activeProfile < 0 || cfg.activeProfile > 1) cfg.activeProfile = 0;
                   instance = cfg;
               }
 
@@ -233,6 +336,7 @@ jobs:
           import net.minecraft.client.MinecraftClient;
           import net.minecraft.client.option.KeyBinding;
           import net.minecraft.client.util.InputUtil;
+          import net.minecraft.text.Text;
 
           import java.util.List;
 
@@ -241,22 +345,40 @@ jobs:
               private static boolean sneakHeld = false;
               private static int index = 0;
               private static int phase = 0;
+              private static int executed = 0;
               private static long nextTime = 0;
               private static MacroConfig.Step current = null;
+              private static final boolean[] ready = new boolean[9];
 
               public static void toggle() {
                   if (running) {
-                      stop();
-                  } else {
-                      running = true;
-                      index = 0;
-                      phase = 0;
-                      nextTime = 0;
-                      current = null;
+                      cancel();
+                      return;
                   }
+                  MinecraftClient mc = MinecraftClient.getInstance();
+                  if (mc.player == null) return;
+                  MacroConfig cfg = MacroConfig.get();
+                  MacroConfig.Profile p = MacroConfig.profile();
+                  long now = System.currentTimeMillis();
+                  for (int i = 0; i < 9; i++) {
+                      ready[i] = true;
+                      if (cfg.skipOnCooldown) {
+                          int wi = MacroConfig.findWeapon(p, mc.player.getInventory().getStack(i));
+                          if (wi >= 0) {
+                              MacroConfig.Weapon w = p.weapons.get(wi);
+                              ready[i] = w.cd <= 0 || w.readyAt <= now;
+                          }
+                      }
+                  }
+                  running = true;
+                  index = 0;
+                  phase = 0;
+                  executed = 0;
+                  nextTime = 0;
+                  current = null;
               }
 
-              private static void stop() {
+              public static void cancel() {
                   if (sneakHeld) {
                       MinecraftClient.getInstance().options.sneakKey.setPressed(false);
                       sneakHeld = false;
@@ -265,10 +387,14 @@ jobs:
                   phase = 0;
               }
 
+              private static int slotIdx(MacroConfig.Step s) {
+                  return Math.max(1, Math.min(9, s.slot)) - 1;
+              }
+
               public static void tick(MinecraftClient mc) {
                   if (!running) return;
                   if (mc.player == null || mc.world == null || mc.currentScreen != null) {
-                      stop();
+                      cancel();
                       return;
                   }
                   long now = System.currentTimeMillis();
@@ -276,20 +402,41 @@ jobs:
                   if (phase == 0) {
                       if (now < nextTime) return;
 
-                      List<MacroConfig.Step> steps = MacroConfig.get().steps;
-                      while (index < steps.size() && !steps.get(index).enabled) index++;
+                      MacroConfig cfg = MacroConfig.get();
+                      MacroConfig.Profile p = MacroConfig.profile();
+                      List<MacroConfig.Step> steps = p.steps;
+
+                      while (index < steps.size()) {
+                          MacroConfig.Step st = steps.get(index);
+                          if (st.enabled && ready[slotIdx(st)]) break;
+                          index++;
+                      }
                       if (index >= steps.size()) {
-                          stop();
+                          if (executed == 0 && cfg.skipOnCooldown) {
+                              boolean anyEnabled = false;
+                              for (MacroConfig.Step st : steps) if (st.enabled) anyEnabled = true;
+                              if (anyEnabled) mc.player.sendMessage(Text.literal("Todas las armas estan en cooldown"), true);
+                          }
+                          cancel();
                           return;
                       }
 
                       current = steps.get(index);
                       index++;
+                      executed++;
 
-                      mc.player.getInventory().selectedSlot = Math.max(1, Math.min(9, current.slot)) - 1;
+                      int si = slotIdx(current);
+                      mc.player.getInventory().selectedSlot = si;
+
+                      if (current.action != 0) {
+                          int wi = MacroConfig.findWeapon(p, mc.player.getInventory().getStack(si));
+                          if (wi >= 0) {
+                              MacroConfig.Weapon w = p.weapons.get(wi);
+                              if (w.cd > 0) w.readyAt = now + w.cd * 1000L;
+                          }
+                      }
 
                       if (current.action >= 4) {
-                          // Primero se agacha; el click sale 1 tick despues
                           mc.options.sneakKey.setPressed(true);
                           sneakHeld = true;
                           phase = 1;
@@ -325,89 +472,17 @@ jobs:
           }
           EOF
 
-          cat > src/main/java/com/personal/armamacro/ConfigScreen.java <<'EOF'
+          cat > src/main/java/com/personal/armamacro/CooldownHud.java <<'EOF'
           package com.personal.armamacro;
 
+          import net.minecraft.client.MinecraftClient;
           import net.minecraft.client.gui.DrawContext;
-          import net.minecraft.client.gui.screen.Screen;
-          import net.minecraft.client.gui.widget.ButtonWidget;
-          import net.minecraft.client.gui.widget.TextFieldWidget;
+          import net.minecraft.client.render.RenderTickCounter;
+          import net.minecraft.item.ItemStack;
           import net.minecraft.text.Text;
 
-          public class ConfigScreen extends Screen {
-              private static final int ROW_H = 22;
-              private static final int TOP = 40;
+          import java.util.List;
 
-              private int x0;
-
-              public ConfigScreen() {
-                  super(Text.literal("Soup Visuals - Secuencia de armas"));
-              }
-
-              private static Text onText(MacroConfig.Step s) {
-                  return Text.literal(s.enabled ? "ON" : "OFF");
-              }
-
-              @Override
-              protected void init() {
-                  x0 = this.width / 2 - 140;
-                  MacroConfig cfg = MacroConfig.get();
-
-                  for (int i = 0; i < MacroConfig.MAX_STEPS; i++) {
-                      final MacroConfig.Step s = cfg.steps.get(i);
-                      int y = TOP + i * ROW_H;
-
-                      addDrawableChild(ButtonWidget.builder(onText(s), b -> {
-                          s.enabled = !s.enabled;
-                          b.setMessage(onText(s));
-                      }).dimensions(x0, y, 40, 20).build());
-
-                      addDrawableChild(ButtonWidget.builder(Text.literal("Slot " + s.slot), b -> {
-                          s.slot = s.slot % 9 + 1;
-                          b.setMessage(Text.literal("Slot " + s.slot));
-                      }).dimensions(x0 + 44, y, 60, 20).build());
-
-                      addDrawableChild(ButtonWidget.builder(Text.literal(MacroConfig.ACTION_NAMES[s.action]), b -> {
-                          s.action = (s.action + 1) % MacroConfig.ACTION_NAMES.length;
-                          b.setMessage(Text.literal(MacroConfig.ACTION_NAMES[s.action]));
-                      }).dimensions(x0 + 108, y, 110, 20).build());
-
-                      TextFieldWidget delay = new TextFieldWidget(this.textRenderer, x0 + 222, y, 58, 20, Text.literal("ms"));
-                      delay.setMaxLength(5);
-                      delay.setText(String.valueOf(s.delay));
-                      delay.setTextPredicate(str -> str.matches("\\d{0,5}"));
-                      delay.setChangedListener(str -> s.delay = str.isEmpty() ? 0 : Integer.parseInt(str));
-                      addDrawableChild(delay);
-                  }
-
-                  addDrawableChild(ButtonWidget.builder(Text.literal("Guardar y cerrar"), b -> this.close())
-                          .dimensions(this.width / 2 - 75, TOP + MacroConfig.MAX_STEPS * ROW_H + 6, 150, 20).build());
-              }
-
-              @Override
-              public void render(DrawContext ctx, int mouseX, int mouseY, float delta) {
-                  super.render(ctx, mouseX, mouseY, delta);
-                  ctx.drawCenteredTextWithShadow(this.textRenderer, this.title, this.width / 2, 8, 0xFFFFFF);
-                  ctx.drawCenteredTextWithShadow(this.textRenderer,
-                          Text.literal("Clic en los botones para cambiar. Espera = cooldown en ms antes del siguiente paso."),
-                          this.width / 2, 20, 0xAAAAAA);
-                  int y = TOP - 10;
-                  ctx.drawTextWithShadow(this.textRenderer, "Usar", x0 + 8, y, 0xFFFFFF);
-                  ctx.drawTextWithShadow(this.textRenderer, "Slot", x0 + 62, y, 0xFFFFFF);
-                  ctx.drawTextWithShadow(this.textRenderer, "Accion", x0 + 140, y, 0xFFFFFF);
-                  ctx.drawTextWithShadow(this.textRenderer, "Espera ms", x0 + 224, y, 0xFFFFFF);
-              }
-
-              @Override
-              public void removed() {
-                  MacroConfig.save();
-              }
-          }
-          EOF
-      - name: Compilar
-        working-directory: /tmp/proj
-        run: gradle build
-      - uses: actions/upload-artifact@v4
-        with:
-          name: armamacro-jar
-          path: /tmp/proj/build/libs/*.jar
+          public class CooldownHud {
+              public static void render(DrawContext ctx, RenderTickCounter tickCounter) {
+                  MinecraftClient mc = MinecraftClient.getInst
