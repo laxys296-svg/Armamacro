@@ -1,0 +1,212 @@
+#####FILE:src/main/java/com/personal/armamacro/CooldownScreen.java#####
+package com.personal.armamacro;
+
+import net.minecraft.client.gui.DrawContext;
+import net.minecraft.client.gui.screen.Screen;
+import net.minecraft.client.gui.widget.ButtonWidget;
+import net.minecraft.client.gui.widget.TextFieldWidget;
+import net.minecraft.item.ItemStack;
+import net.minecraft.registry.Registries;
+import net.minecraft.text.Text;
+
+public class CooldownScreen extends Screen {
+    private static final int PER_PAGE = 8;
+    private static final int ROW_H = 22;
+    private static final int TOP = 40;
+
+    private final Screen parent;
+    private final int page;
+    private int x0;
+
+    public CooldownScreen(Screen parent, int page) {
+        super(Text.literal("Cooldowns de armas - " + MacroConfig.profileName()));
+        this.parent = parent;
+        this.page = page;
+    }
+
+    private int pages() {
+        return (MacroConfig.MAX_WEAPONS + PER_PAGE - 1) / PER_PAGE;
+    }
+
+    @Override
+    protected void init() {
+        x0 = this.width / 2 - 131;
+        MacroConfig.Profile p = MacroConfig.profile();
+
+        for (int r = 0; r < PER_PAGE; r++) {
+            int idx = page * PER_PAGE + r;
+            if (idx >= p.weapons.size()) break;
+            final MacroConfig.Weapon w = p.weapons.get(idx);
+            int y = TOP + r * ROW_H;
+
+            final TextFieldWidget nameF = new TextFieldWidget(this.textRenderer, x0 + 20, y, 120, 18, Text.literal("nombre"));
+            nameF.setMaxLength(60);
+            nameF.setText(w.name);
+            nameF.setChangedListener(s -> w.name = s);
+            addDrawableChild(nameF);
+
+            TextFieldWidget cdF = new TextFieldWidget(this.textRenderer, x0 + 144, y, 44, 18, Text.literal("s"));
+            cdF.setMaxLength(4);
+            cdF.setText(String.valueOf(w.cd));
+            cdF.setTextPredicate(str -> str.matches("\\d{0,4}"));
+            cdF.setChangedListener(s -> w.cd = s.isEmpty() ? 0 : Integer.parseInt(s));
+            addDrawableChild(cdF);
+
+            addDrawableChild(ButtonWidget.builder(Text.literal("Capturar"), b -> {
+                if (this.client == null || this.client.player == null) return;
+                ItemStack st = this.client.player.getMainHandStack();
+                if (st.isEmpty()) {
+                    this.client.player.sendMessage(Text.literal("Sostene el arma en la mano"), true);
+                    return;
+                }
+                w.name = st.getName().getString();
+                w.item = Registries.ITEM.getId(st.getItem()).toString();
+                nameF.setText(w.name);
+            }).dimensions(x0 + 192, y, 70, 18).build());
+        }
+
+        int by = TOP + PER_PAGE * ROW_H + 4;
+        ButtonWidget prev = ButtonWidget.builder(Text.literal("<"), b ->
+                this.client.setScreen(new CooldownScreen(parent, page - 1)))
+                .dimensions(x0, by, 30, 18).build();
+        prev.active = page > 0;
+        addDrawableChild(prev);
+
+        ButtonWidget next = ButtonWidget.builder(Text.literal(">"), b ->
+                this.client.setScreen(new CooldownScreen(parent, page + 1)))
+                .dimensions(x0 + 232, by, 30, 18).build();
+        next.active = page < pages() - 1;
+        addDrawableChild(next);
+
+        addDrawableChild(ButtonWidget.builder(Text.literal("Volver"), b -> this.close())
+                .dimensions(x0 + 66, by, 130, 18).build());
+    }
+
+    @Override
+    public void render(DrawContext ctx, int mouseX, int mouseY, float delta) {
+        super.render(ctx, mouseX, mouseY, delta);
+        ctx.drawCenteredTextWithShadow(this.textRenderer, this.title, this.width / 2, 6, 0xFFFFFF);
+        ctx.drawCenteredTextWithShadow(this.textRenderer,
+                Text.literal("Sostene el arma y pulsa Capturar. Segundos: 0 = sin cooldown"), this.width / 2, 18, 0xAAAAAA);
+        ctx.drawTextWithShadow(this.textRenderer, "Nombre del arma", x0 + 22, TOP - 10, 0xAAAAAA);
+        ctx.drawTextWithShadow(this.textRenderer, "CD (s)", x0 + 146, TOP - 10, 0xAAAAAA);
+
+        MacroConfig.Profile p = MacroConfig.profile();
+        for (int r = 0; r < PER_PAGE; r++) {
+            int idx = page * PER_PAGE + r;
+            if (idx >= p.weapons.size()) break;
+            ctx.drawItem(MacroConfig.stackOf(p.weapons.get(idx).item), x0, TOP + r * ROW_H + 1);
+        }
+        int by = TOP + PER_PAGE * ROW_H + 4;
+        ctx.drawCenteredTextWithShadow(this.textRenderer,
+                Text.literal("Pagina " + (page + 1) + "/" + pages()), this.width / 2, by + 22, 0xAAAAAA);
+    }
+
+    @Override
+    public void close() {
+        if (this.client != null) this.client.setScreen(parent);
+    }
+
+    @Override
+    public void removed() {
+        MacroConfig.save();
+    }
+}
+
+#####FILE:src/main/java/com/personal/armamacro/ConfigScreen.java#####
+package com.personal.armamacro;
+
+import net.minecraft.client.gui.DrawContext;
+import net.minecraft.client.gui.screen.Screen;
+import net.minecraft.client.gui.widget.ButtonWidget;
+import net.minecraft.client.gui.widget.TextFieldWidget;
+import net.minecraft.text.Text;
+
+public class ConfigScreen extends Screen {
+    private static final int ROW_H = 19;
+    private static final int TOP = 28;
+
+    private int x0;
+
+    public ConfigScreen() {
+        super(Text.literal("Soup Visuals - " + MacroConfig.profileName()));
+    }
+
+    private static Text onText(MacroConfig.Step s) {
+        return Text.literal(s.enabled ? "ON" : "OFF");
+    }
+
+    @Override
+    protected void init() {
+        x0 = this.width / 2 - 140;
+        MacroConfig cfg = MacroConfig.get();
+        MacroConfig.Profile p = MacroConfig.profile();
+
+        for (int i = 0; i < MacroConfig.MAX_STEPS; i++) {
+            final MacroConfig.Step s = p.steps.get(i);
+            int y = TOP + i * ROW_H;
+
+            addDrawableChild(ButtonWidget.builder(onText(s), b -> {
+                s.enabled = !s.enabled;
+                b.setMessage(onText(s));
+            }).dimensions(x0, y, 40, 18).build());
+
+            addDrawableChild(ButtonWidget.builder(Text.literal("Slot " + s.slot), b -> {
+                s.slot = s.slot % 9 + 1;
+                b.setMessage(Text.literal("Slot " + s.slot));
+            }).dimensions(x0 + 44, y, 60, 18).build());
+
+            addDrawableChild(ButtonWidget.builder(Text.literal(MacroConfig.ACTION_NAMES[s.action]), b -> {
+                s.action = (s.action + 1) % MacroConfig.ACTION_NAMES.length;
+                b.setMessage(Text.literal(MacroConfig.ACTION_NAMES[s.action]));
+            }).dimensions(x0 + 108, y, 110, 18).build());
+
+            TextFieldWidget delay = new TextFieldWidget(this.textRenderer, x0 + 222, y, 58, 18, Text.literal("ms"));
+            delay.setMaxLength(5);
+            delay.setText(String.valueOf(s.delay));
+            delay.setTextPredicate(str -> str.matches("\\d{0,5}"));
+            delay.setChangedListener(str -> s.delay = str.isEmpty() ? 0 : Integer.parseInt(str));
+            addDrawableChild(delay);
+        }
+
+        int by = TOP + MacroConfig.MAX_STEPS * ROW_H + 4;
+
+        addDrawableChild(ButtonWidget.builder(Text.literal("Perfil: " + MacroConfig.profileName()), b -> {
+            MacroConfig.switchProfile();
+            this.client.setScreen(new ConfigScreen());
+        }).dimensions(x0, by, 90, 18).build());
+
+        addDrawableChild(ButtonWidget.builder(Text.literal("Cooldowns"), b -> {
+            this.client.setScreen(new CooldownScreen(this, 0));
+        }).dimensions(x0 + 95, by, 90, 18).build());
+
+        addDrawableChild(ButtonWidget.builder(Text.literal("Timers: " + (cfg.showHud ? "ON" : "OFF")), b -> {
+            cfg.showHud = !cfg.showHud;
+            b.setMessage(Text.literal("Timers: " + (cfg.showHud ? "ON" : "OFF")));
+        }).dimensions(x0 + 190, by, 90, 18).build());
+
+        addDrawableChild(ButtonWidget.builder(Text.literal("Saltar en CD: " + (cfg.skipOnCooldown ? "SI" : "NO")), b -> {
+            cfg.skipOnCooldown = !cfg.skipOnCooldown;
+            b.setMessage(Text.literal("Saltar en CD: " + (cfg.skipOnCooldown ? "SI" : "NO")));
+        }).dimensions(x0, by + 21, 137, 18).build());
+
+        addDrawableChild(ButtonWidget.builder(Text.literal("Guardar y cerrar"), b -> this.close())
+                .dimensions(x0 + 142, by + 21, 138, 18).build());
+    }
+
+    @Override
+    public void render(DrawContext ctx, int mouseX, int mouseY, float delta) {
+        super.render(ctx, mouseX, mouseY, delta);
+        ctx.drawCenteredTextWithShadow(this.textRenderer, this.title, this.width / 2, 4, 0xFFFFFF);
+        int y = TOP - 10;
+        ctx.drawTextWithShadow(this.textRenderer, "Usar", x0 + 8, y, 0xAAAAAA);
+        ctx.drawTextWithShadow(this.textRenderer, "Slot", x0 + 62, y, 0xAAAAAA);
+        ctx.drawTextWithShadow(this.textRenderer, "Accion", x0 + 140, y, 0xAAAAAA);
+        ctx.drawTextWithShadow(this.textRenderer, "Espera ms", x0 + 224, y, 0xAAAAAA);
+    }
+
+    @Override
+    public void removed() {
+        MacroConfig.save();
+    }
+}
